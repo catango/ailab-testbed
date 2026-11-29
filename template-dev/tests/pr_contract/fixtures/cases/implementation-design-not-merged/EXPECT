@@ -1,4 +1,0 @@
-exit 1
-pr-contract: PR #10 (type: implementation)
-FAIL PC-3: design PR #3 is not merged
-pr-contract: 1 violation

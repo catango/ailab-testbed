@@ -114,7 +114,20 @@
       "Bash(* ~/.ssh/*)",
       "Bash(* $HOME/.ssh/*)",
       "Bash(* ${HOME}/.ssh/*)",
-      "Bash(* */.ssh/*)"
+      "Bash(* */.ssh/*)",
+      "Bash(terraform apply*)",
+      "Bash(terraform destroy*)",
+      "Bash(terraform import*)",
+      "Bash(tofu apply*)",
+      "Bash(tofu destroy*)",
+      "Bash(oci *)",
+      "Bash(scripts/operator/*)",
+      "Bash(./scripts/operator/*)",
+      "Bash(bash *scripts/operator/*)",
+      "Bash(sh *scripts/operator/*)",
+      "Bash(python *scripts/operator/*)",
+      "Bash(python3 *scripts/operator/*)",
+      "Bash(ansible-playbook *ansible/operator.yml*)"
     ],
     "ask": [
       "Bash(gh api *)",
