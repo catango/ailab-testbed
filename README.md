@@ -1,2 +1,5 @@
-# ai-software-template
-Template for AI-assisted, specification-driven projects
+# new-project
+
+Generated from the software template with the platform preset.
+
+Documentation index: [docs/README.md](docs/README.md).
