@@ -8,7 +8,7 @@ every session.
 
 ## What belongs here
 
-- What the project is and who uses it, in a few lines.
+- What the project is and who uses it, in one or two short lines.
 - Language, framework, and layout conventions that a reader cannot see from the code.
 - How to build, test, and run it locally, if `./scripts/quality-gate.sh` does not already cover it.
 - Decisions that are specific to this project. Rules that apply to every repository stay in `CLAUDE.md`.
