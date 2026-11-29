@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Create the five-file skeleton of a change request.
+
+    scripts/new-cr [--dry-run] [--root DIR/] <n> <slug>
+
+`<n>` is the issue number of THIS repository (a positive integer, no leading zero); `<slug>` names the branches
+(`design/CR-<n>-<slug>`, `impl/CR-<n>-<slug>`): lowercase letters, digits, and single hyphens, at most 40 characters.
+The files are copied from `docs/cr/_template/` into `<root>cr/CR-<n>/`, with the issue number (in `CR-<n>` and `#<n>` only) and `<slug>` filled in;
+a `CR-<n>` or `#<n>` that is left after that (in a form the script does not fill in) is refused with the file and line. The root is the
+first entry of `workflow.docs_roots` in `config/project.yaml`; `--root` picks another entry of that list (the template repository
+keeps its own records under `template-dev/docs/`). Nothing is overwritten: if the directory exists, or any of its files does,
+the script stops before it writes anything. The files are written into a temporary directory next to the target and renamed into
+place, so a write error leaves nothing behind. --dry-run prints what would be written and writes nothing.
+
+Exit status: 0 done, 1 refused, 2 usage error.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from pr_contract import config as policy  # noqa: E402
+from pr_contract.errors import ConfigError  # noqa: E402
+
+FILES = ("README.md", "impact-analysis.md", "design.md", "acceptance-criteria.md", "implementation-plan.md")
+NUMBER = re.compile(r"[1-9][0-9]{0,8}")
+SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+MAX_SLUG = 40
+MAX_BYTES = 65536
+# The only places where `<n>` is the issue number: `CR-<n>` (also in the branch names `design/CR-<n>-<slug>`, and in a path of this
+# repository that starts at a word boundary: `cr/CR-<n>`, `docs/cr/CR-<n>`, or `<record root>cr/CR-<n>`) and `#<n>`. An `<n>` that belongs to
+# another record (`ADR-<n>`, `<repo>:ADR-<n>`, `<owner>/<repo>#<n>`) is kept as it is. Both forms must stand alone: start of the text,
+# whitespace, a pipe, a bracket, a parenthesis, a quote, a backtick, a Markdown emphasis mark, `~`, or a comma before them. A `/` or `:` is
+# deliberately not a leading character, and a path is not accepted after another path segment: `<repo>/CR-<n>`, `<repo>:CR-<n>` and
+# `<repo>/docs/cr/CR-<n>` name a record of another repository.
+LEAD = r"\s|(\[`*_\"'~,"
+# A qualified reference to an issue or pull request of another repository: `<owner>/<repo>#<n>` (a name, or the literal `<owner>` and
+# `<repo>`). It is matched first, left to right, so what the filler keeps and what the guard accepts is the same text.
+QUALIFIED = r"(?<![\w.<>/-])(?:[\w.-]+|<[\w.-]+>)/(?:[\w.-]+|<[\w.-]+>)#<n>"
+QUALIFIED_TAIL = re.compile(QUALIFIED)
+# What is left after the replacement must not look like an issue number that was missed: any `CR-<n>`, and any `#<n>` that is not the tail
+# of a qualified reference. Such a text is refused, never written with a placeholder in it.
+LEFTOVER = re.compile(r"CR-<n>|#<n>")
+
+
+def issue_number_pattern(record_root):
+    """The pattern for the places where `<n>` is the issue number; `record_root` is the root of this run (`docs/`)."""
+    roots = "|".join(re.escape(root) for root in sorted({"", "docs/", record_root}, key=len, reverse=True))
+    return re.compile(
+        rf"(?P<keep>{QUALIFIED})"
+        rf"|(?:(?<![^{LEAD}])(?:{roots})cr/|(?<![^{LEAD}])|(?<=design/)|(?<=impl/))CR-<n>(?![^\W_]|<)"
+        rf"|(?<![^{LEAD}])#<n>(?![^\W_])")
+MAX_LEFTOVER_REPORTED = 5
+
+
+def refuse(message, code=1):
+    print(f"new-cr: {message}", file=sys.stderr)
+    return code
+
+
+def real_directory(path):
+    """True for a directory that is not a symbolic link (nothing is written through a link)."""
+    return path.is_dir() and not path.is_symlink()
+
+
+def fill(body, number, slug, record_root):
+    """The skeleton text with the issue number and the slug filled in, and every other `<n>` left alone."""
+    body = issue_number_pattern(record_root).sub(
+        lambda match: match.group(0) if match.group("keep") else match.group(0).replace("<n>", number), body)
+    return body.replace("<slug>", slug)
+
+
+def unfilled(rendered):
+    """["file:line"] of the rendered text where an issue-number placeholder is still left (the files are named as in the skeleton)."""
+    found = []
+    for name, body in rendered.items():
+        for number, line in enumerate(body.split("\n"), 1):
+            if LEFTOVER.search(QUALIFIED_TAIL.sub("", line)):
+                found.append(f"docs/cr/_template/{name}:{number}")
+    return found
+
+
+def by_hand(leftovers, base):
+    """The part of a message that names what the cleanup could not remove (paths relative to `base`)."""
+    return f"remove {', '.join(os.path.relpath(path, base) for path in leftovers)} by hand"
+
+
+def write_all(relative, target, rendered):
+    """Write the files into a new sibling directory and rename it to `target`, so the target is never half written.
+
+    On any failure what this run created (the temporary directory and any directory above the target that did not exist) is removed
+    again, and nothing that existed before is touched. Returns None, or (the error, the paths this run created and could not remove).
+    """
+    made = []
+    staging = target.parent / f".{target.name}.new-{os.getpid()}"
+    try:
+        missing, current = [], target.parent
+        while not current.exists():
+            missing.append(current)
+            current = current.parent
+        for directory in reversed(missing):
+            directory.mkdir()
+            made.append(directory)
+        staging.mkdir()
+        made.append(staging)
+        for name, body in rendered.items():
+            with open(staging / name, "x", encoding="utf-8") as handle:
+                handle.write(body)
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(f"{relative} appeared during the run")
+        os.rename(staging, target)
+        return None
+    except BaseException as error:
+        leftovers = []
+        for directory in reversed(made):
+            try:
+                if directory == staging:
+                    shutil.rmtree(directory)
+                else:
+                    directory.rmdir()
+            except OSError:
+                if os.path.lexists(directory):
+                    leftovers.append(directory)
+        if isinstance(error, OSError):
+            return error, leftovers
+        if leftovers:  # an interrupt: the exception goes on, but what is left is still named
+            base = target.parents[relative.count("/")]
+            print(f"new-cr: interrupted; the cleanup failed too: {by_hand(leftovers, base)}", file=sys.stderr)
+        raise
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="new-cr", description="Create the five-file skeleton of a change request.")
+    parser.add_argument("number", help="issue number of this repository")
+    parser.add_argument("slug", help="branch slug: lowercase letters, digits, single hyphens")
+    parser.add_argument("--dry-run", action="store_true", help="print what would be written, write nothing")
+    parser.add_argument("--root", help="record root from workflow.docs_roots (default: the first)")
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exit_:
+        return 2 if exit_.code else 0
+
+    if not NUMBER.fullmatch(args.number):
+        return refuse("<n> must be the issue number: digits, no leading zero", 2)
+    if len(args.slug) > MAX_SLUG or not SLUG.fullmatch(args.slug):
+        return refuse(f"<slug> must be lowercase letters, digits, and single hyphens, at most {MAX_SLUG} characters", 2)
+
+    root = HERE.parent
+    try:
+        text = (root / "config" / "project.yaml").read_text(encoding="utf-8")
+        if len(text.encode()) > policy.MAX_TEXT:
+            raise ConfigError("configuration is too large")
+        roots = policy.docs_roots(policy.parse_yaml(text))
+    except (OSError, UnicodeDecodeError, ConfigError) as error:
+        return refuse(f"docs_roots cannot be read from config/project.yaml ({error})")
+    record_root = args.root if args.root is not None else roots[0]
+    if record_root not in roots:
+        return refuse(f"--root must be one of workflow.docs_roots: {', '.join(roots)}", 2)
+
+    skeleton = root / "docs" / "cr" / "_template"
+    if not real_directory(skeleton):
+        return refuse("docs/cr/_template/ is missing")
+    bodies = {}
+    for name in FILES:
+        source = skeleton / name
+        if source.is_symlink() or not source.is_file() or source.stat().st_size > MAX_BYTES:
+            return refuse(f"docs/cr/_template/{name} is missing or not a plain file")
+        try:
+            bodies[name] = source.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return refuse(f"docs/cr/_template/{name} cannot be read as text")
+
+    # Containment before anything is created: every existing directory on the way is a real directory inside the repository,
+    # and the target does not exist in any form.
+    relative = f"{record_root}cr/CR-{args.number}"
+    current = root
+    for part in relative.split("/"):
+        current = current / part
+        if current.is_symlink():
+            return refuse(f"{relative} goes through a symbolic link; nothing was written")
+        if not current.exists():
+            break
+        if current != root / relative and not current.is_dir():
+            return refuse(f"{os.path.relpath(current, root)} is not a directory; nothing was written")
+    target = root / relative
+    if target.exists() or target.is_symlink():
+        return refuse(f"{relative} already exists; nothing was overwritten")
+    if os.path.commonpath([root.resolve(), (root / record_root).resolve()]) != str(root.resolve()):
+        return refuse("the record root leaves the repository; nothing was written")
+
+    rendered = {name: fill(body, args.number, args.slug, record_root) for name, body in bodies.items()}
+    left = unfilled(rendered)
+    if left:
+        more = f" (and {len(left) - MAX_LEFTOVER_REPORTED} more)" if len(left) > MAX_LEFTOVER_REPORTED else ""
+        return refuse(f"the issue number is still a placeholder at {', '.join(left[:MAX_LEFTOVER_REPORTED])}{more}: write CR-<n> and #<n> "
+                      "as separate words, or after a quote, emphasis mark, bracket, or `/cr/`; nothing was written")
+    if args.dry_run:
+        print("Dry run: nothing is written.")
+    else:
+        failed = write_all(relative, target, rendered)
+        if failed:
+            error, leftovers = failed
+            if leftovers:
+                return refuse(f"write failed: {error}; the cleanup failed too: {by_hand(leftovers, root)}")
+            return refuse(f"write failed: {error}; nothing was left behind")
+    for name in FILES:
+        print(f"  {'would write' if args.dry_run else 'wrote'} {relative}/{name}")
+    print(f"new-cr: {'would create' if args.dry_run else 'created'} {relative}/ with {len(FILES)} files "
+          f"(branches design/CR-{args.number}-{args.slug}, impl/CR-{args.number}-{args.slug})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
